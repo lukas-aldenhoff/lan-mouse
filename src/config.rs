@@ -133,6 +133,13 @@ pub enum Command {
     Cli(CliArgs),
     /// run in daemon mode
     Daemon,
+    /// send files to the connected machine's Downloads/LanMouse folder
+    /// (needs a running lan-mouse)
+    Send {
+        /// files to send
+        #[arg(required = true)]
+        files: Vec<std::path::PathBuf>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, ValueEnum)]

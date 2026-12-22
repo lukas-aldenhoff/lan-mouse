@@ -29,4 +29,5 @@ cp -r "$SYSROOT/ucrt64/share/glib-2.0/schemas" "$OUT/share/glib-2.0/"
 glib-compile-schemas "$OUT/share/glib-2.0/schemas"
 cp -r "$SYSROOT/ucrt64/share/icons" "$OUT/share/" 2>/dev/null || true
 cp -r "$SYSROOT/ucrt64/lib/gdk-pixbuf-2.0" "$OUT/lib/" 2>/dev/null || true
+cp "$TOOLS/install-send-to.ps1" "$OUT/"
 echo "bundle ready in $OUT"

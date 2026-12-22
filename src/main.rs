@@ -10,7 +10,7 @@ use lan_mouse::{
 use lan_mouse_cli::CliError;
 #[cfg(feature = "gtk")]
 use lan_mouse_gtk::GtkError;
-use lan_mouse_ipc::{IpcError, IpcListenerCreationError};
+use lan_mouse_ipc::{ConnectionError, FrontendRequest, IpcError, IpcListenerCreationError};
 use std::{future::Future, io, process};
 use thiserror::Error;
 use tokio::task::LocalSet;
@@ -34,6 +34,10 @@ enum LanMouseError {
     Gtk(#[from] GtkError),
     #[error(transparent)]
     Cli(#[from] CliError),
+    #[error("lan-mouse is not running: {0}")]
+    NotRunning(#[from] ConnectionError),
+    #[error("{0}")]
+    Send(String),
 }
 
 fn main() {
@@ -54,6 +58,15 @@ fn run() -> Result<(), LanMouseError> {
             Command::TestEmulation(args) => run_async(emulation_test::run(config, args))?,
             Command::TestCapture(args) => run_async(capture_test::run(config, args))?,
             Command::Cli(cli_args) => run_async(lan_mouse_cli::run(cli_args))?,
+            Command::Send { files } => {
+                if let Err(e) = send_files(files) {
+                    // launched from Explorer's "Send to": the console is
+                    // minimized and gone right away, so show errors visibly
+                    #[cfg(windows)]
+                    error_dialog(&e.to_string());
+                    return Err(e);
+                }
+            }
             Command::Daemon => {
                 // if daemon is specified we run the service
                 match run_async(run_service(config)) {
@@ -105,6 +118,41 @@ fn run() -> Result<(), LanMouseError> {
     }
 
     Ok(())
+}
+
+/// Hand files to the running lan-mouse service, which sends them to the
+/// connected peer's drop folder.
+fn send_files(files: Vec<std::path::PathBuf>) -> Result<(), LanMouseError> {
+    let mut paths = Vec::with_capacity(files.len());
+    for file in files {
+        // the service has a different working directory: send absolute paths
+        let path = std::fs::canonicalize(&file)
+            .map_err(|e| LanMouseError::Send(format!("{}: {e}", file.display())))?;
+        if !path.is_file() {
+            return Err(LanMouseError::Send(format!(
+                "{}: only files can be sent, not folders",
+                file.display()
+            )));
+        }
+        paths.push(path);
+    }
+    let (_events, mut requests) = lan_mouse_ipc::try_connect()?;
+    requests.request(FrontendRequest::SendFiles(paths))?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn error_dialog(message: &str) {
+    use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+    use windows::core::HSTRING;
+    unsafe {
+        MessageBoxW(
+            None,
+            &HSTRING::from(message),
+            &HSTRING::from("Lan Mouse: send failed"),
+            MB_OK | MB_ICONERROR,
+        );
+    }
 }
 
 fn run_async<F, E>(f: F) -> Result<(), LanMouseError>

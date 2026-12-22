@@ -292,6 +292,8 @@ pub enum FrontendRequest {
     /// does not block forever. `None` also clears a previously sent identifier,
     /// e.g. once the window was closed and its handle became invalid.
     WindowIdentifier(Option<WindowIdentifier>),
+    /// send files to the connected peer's drop folder
+    SendFiles(Vec<std::path::PathBuf>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

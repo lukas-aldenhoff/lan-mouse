@@ -14,6 +14,20 @@ struct ActiveOutgoingTransfer {
     files: Vec<PathBuf>,
     file_metadata: Vec<FileMetadata>,
     ack_tx: Option<tokio::sync::mpsc::Sender<(u64, u32, u64)>>,
+    /// sent as [`ClipboardMessage::FileSend`] (peer saves to its drop folder)
+    /// instead of a clipboard [`ClipboardMessage::FileOffer`]
+    to_drop_dir: bool,
+}
+
+impl ActiveOutgoingTransfer {
+    fn offer_message(&self) -> ClipboardMessage {
+        let (id, files) = (self.id, self.file_metadata.clone());
+        if self.to_drop_dir {
+            ClipboardMessage::FileSend { id, files }
+        } else {
+            ClipboardMessage::FileOffer { id, files }
+        }
+    }
 }
 
 struct ActiveIncomingTransfer {
@@ -29,6 +43,9 @@ struct ActiveIncomingTransfer {
     total_hash_time: std::time::Duration,
     total_bytes_received: u64,
     last_ui_update: std::time::Instant,
+    /// move the files into [`super::drop_dir`] when done instead of
+    /// putting them on the OS clipboard
+    to_drop_dir: bool,
 }
 
 pub static EXPECTING_FILE_ECHO: std::sync::atomic::AtomicBool =
@@ -48,6 +65,7 @@ pub fn init_file_task() {
         let mut incoming_rx = super::CLIPBOARD_INCOMING.subscribe();
 
         let mut transport_connected_rx = super::CLIPBOARD_TRANSPORT_CONNECTED.subscribe();
+        let mut send_files_rx = super::SEND_FILES.subscribe();
 
         let mut active_outgoing: Option<ActiveOutgoingTransfer> = None;
         let mut active_incoming: Option<ActiveIncomingTransfer> = None;
@@ -64,18 +82,21 @@ pub fn init_file_task() {
         loop {
             tokio::select! {
                 Ok(_) = local_change_rx.recv() => {
-                    handle_local_clipboard_change(&mut active_outgoing).await;
+                    let files = read_os_clipboard_files().await;
+                    if !files.is_empty() {
+                        start_outgoing(files, false, &mut active_outgoing).await;
+                    }
+                }
+                Ok(files) = send_files_rx.recv() => {
+                    start_outgoing(files, true, &mut active_outgoing).await;
                 }
                 Ok(msg) = incoming_rx.recv() => {
                     handle_incoming_message(msg, &mut active_outgoing, &mut active_incoming).await;
                 }
                 Ok(_) = transport_connected_rx.recv() => {
                     if let Some(outgoing) = &active_outgoing {
-                        log::info!("Transport connected, resending FileOffer {}", outgoing.id);
-                        let _ = super::CLIPBOARD_OUTGOING.send(ClipboardMessage::FileOffer {
-                            id: outgoing.id,
-                            files: outgoing.file_metadata.clone(),
-                        });
+                        log::info!("Transport connected, resending offer {}", outgoing.id);
+                        let _ = super::CLIPBOARD_OUTGOING.send(outgoing.offer_message());
                     }
                 }
             }
@@ -83,12 +104,13 @@ pub fn init_file_task() {
     });
 }
 
-async fn handle_local_clipboard_change(active_outgoing: &mut Option<ActiveOutgoingTransfer>) {
-    let files = read_os_clipboard_files().await;
-    if files.is_empty() {
-        return; // Not a file copy event
-    }
-
+/// Offer `files` to the peer: for its clipboard (`to_drop_dir == false`,
+/// a local file copy) or for its drop folder ("Send to", drop zone).
+async fn start_outgoing(
+    files: Vec<PathBuf>,
+    to_drop_dir: bool,
+    active_outgoing: &mut Option<ActiveOutgoingTransfer>,
+) {
     let mut total_size = 0u64;
     let mut valid_files = Vec::new();
     let mut file_metadatas = Vec::new();
@@ -141,21 +163,24 @@ async fn handle_local_clipboard_change(active_outgoing: &mut Option<ActiveOutgoi
         .as_nanos() as u64; // Using nanos to avoid collisions with main clipboard task
 
     log::info!(
-        "Detected local file copy, generating FileOffer {id} for {} files",
-        valid_files.len()
+        "Offering {} files to peer (id {id}, {})",
+        valid_files.len(),
+        if to_drop_dir {
+            "drop folder"
+        } else {
+            "clipboard"
+        }
     );
 
-    *active_outgoing = Some(ActiveOutgoingTransfer {
+    let transfer = ActiveOutgoingTransfer {
         id,
         files: valid_files,
-        file_metadata: file_metadatas.clone(),
+        file_metadata: file_metadatas,
         ack_tx: None,
-    });
-
-    let _ = super::CLIPBOARD_OUTGOING.send(ClipboardMessage::FileOffer {
-        id,
-        files: file_metadatas,
-    });
+        to_drop_dir,
+    };
+    let _ = super::CLIPBOARD_OUTGOING.send(transfer.offer_message());
+    *active_outgoing = Some(transfer);
 }
 
 async fn handle_incoming_message(
@@ -163,6 +188,14 @@ async fn handle_incoming_message(
     active_outgoing: &mut Option<ActiveOutgoingTransfer>,
     active_incoming: &mut Option<ActiveIncomingTransfer>,
 ) {
+    // A FileSend is received exactly like a FileOffer, only the final step
+    // (drop folder instead of clipboard) differs.
+    let (msg, to_drop_dir) = match msg {
+        ClipboardMessage::FileSend { id, files } => {
+            (ClipboardMessage::FileOffer { id, files }, true)
+        }
+        msg => (msg, false),
+    };
     match msg {
         ClipboardMessage::FileOffer { id, files } => {
             log::info!("Received FileOffer {id} with {} files", files.len());
@@ -189,6 +222,7 @@ async fn handle_incoming_message(
                 total_hash_time: std::time::Duration::ZERO,
                 total_bytes_received: 0,
                 last_ui_update: std::time::Instant::now(),
+                to_drop_dir,
             });
 
             let _ = crate::clipboard::TRANSFER_EVENTS.send(
@@ -580,14 +614,20 @@ async fn handle_incoming_message(
                         log::info!("Total write time: {:?}", transfer.total_write_time);
                         log::info!("Total hash time: {:?}", transfer.total_hash_time);
 
-                        log::info!("All files complete, writing to OS clipboard.");
                         let mut final_paths = Vec::new();
                         for m in &transfer.metadata {
                             let safe_name = Path::new(&m.name).file_name().unwrap_or_default();
                             final_paths.push(transfer.temp_dir.join(safe_name));
                         }
 
-                        write_os_clipboard_files(final_paths).await;
+                        if transfer.to_drop_dir {
+                            log::info!("All files complete, moving to drop folder.");
+                            move_to_drop_dir(&final_paths).await;
+                            let _ = tokio::fs::remove_dir_all(&transfer.temp_dir).await;
+                        } else {
+                            log::info!("All files complete, writing to OS clipboard.");
+                            write_os_clipboard_files(final_paths).await;
+                        }
                         let _ = crate::clipboard::TRANSFER_EVENTS.send(
                             lan_mouse_ipc::FrontendEvent::TransferCompleted { transfer_id: id },
                         );
@@ -637,6 +677,56 @@ async fn handle_incoming_message(
         }
         _ => {}
     }
+}
+
+/// Move received files into [`super::drop_dir`], never overwriting:
+/// `name.ext` becomes `name (1).ext`, `name (2).ext`, ... if taken.
+/// Files that failed verification (missing in the temp dir) are skipped.
+async fn move_to_drop_dir(paths: &[PathBuf]) {
+    let dir = super::drop_dir();
+    if let Err(e) = tokio::fs::create_dir_all(&dir).await {
+        log::error!("Failed to create drop folder {}: {e}", dir.display());
+        return;
+    }
+    for src in paths {
+        if !tokio::fs::try_exists(src).await.unwrap_or(false) {
+            continue;
+        }
+        let Some(dest) = unique_path(&dir, src).await else {
+            log::error!(
+                "No free file name for {} in {}",
+                src.display(),
+                dir.display()
+            );
+            continue;
+        };
+        // rename fails across file systems (e.g. /tmp on tmpfs): copy instead
+        let moved = match tokio::fs::rename(src, &dest).await {
+            Ok(()) => Ok(()),
+            Err(_) => tokio::fs::copy(src, &dest).await.map(|_| ()),
+        };
+        match moved {
+            Ok(()) => log::info!("Received file saved to {}", dest.display()),
+            Err(e) => log::error!("Failed to save {}: {e}", dest.display()),
+        }
+    }
+}
+
+async fn unique_path(dir: &Path, src: &Path) -> Option<PathBuf> {
+    let name = src.file_name()?;
+    let candidate = dir.join(name);
+    if !tokio::fs::try_exists(&candidate).await.unwrap_or(true) {
+        return Some(candidate);
+    }
+    let stem = src.file_stem()?.to_string_lossy();
+    let ext = src.extension().map(|e| format!(".{}", e.to_string_lossy()));
+    for n in 1..10_000 {
+        let candidate = dir.join(format!("{stem} ({n}){}", ext.as_deref().unwrap_or("")));
+        if !tokio::fs::try_exists(&candidate).await.unwrap_or(true) {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 #[cfg(target_os = "windows")]
@@ -798,4 +888,43 @@ async fn write_os_clipboard_files(paths: Vec<PathBuf>) {
             log::error!("Failed to write files to Wayland clipboard: {}", e);
         }
     });
+}
+
+#[cfg(test)]
+mod drop_dir_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn unique_path_never_overwrites() {
+        let dir = std::env::temp_dir().join(format!("lan-mouse-unique-{}", std::process::id()));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let src = Path::new("/somewhere/report.pdf");
+
+        assert_eq!(
+            unique_path(&dir, src).await.unwrap(),
+            dir.join("report.pdf")
+        );
+        tokio::fs::write(dir.join("report.pdf"), b"x")
+            .await
+            .unwrap();
+        assert_eq!(
+            unique_path(&dir, src).await.unwrap(),
+            dir.join("report (1).pdf")
+        );
+        tokio::fs::write(dir.join("report (1).pdf"), b"x")
+            .await
+            .unwrap();
+        assert_eq!(
+            unique_path(&dir, src).await.unwrap(),
+            dir.join("report (2).pdf")
+        );
+
+        // no extension
+        tokio::fs::write(dir.join("Makefile"), b"x").await.unwrap();
+        assert_eq!(
+            unique_path(&dir, Path::new("Makefile")).await.unwrap(),
+            dir.join("Makefile (1)")
+        );
+        tokio::fs::remove_dir_all(&dir).await.unwrap();
+    }
 }

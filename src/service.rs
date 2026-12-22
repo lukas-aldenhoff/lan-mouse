@@ -310,6 +310,12 @@ impl Service {
                 log::info!("window identifier: {handle:?}");
                 self.update_window_identifier(handle);
             }
+            FrontendRequest::SendFiles(files) => {
+                log::info!("sending {} file(s) to peer", files.len());
+                if crate::clipboard::SEND_FILES.send(files).is_err() {
+                    log::warn!("file transfer task is not running");
+                }
+            }
         }
     }
 

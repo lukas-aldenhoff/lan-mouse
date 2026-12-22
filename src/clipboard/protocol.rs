@@ -45,6 +45,13 @@ pub enum ClipboardMessage {
         id: u64,
         files: Vec<FileMetadata>,
     },
+    /// Like [`ClipboardMessage::FileOffer`], but the receiver saves the
+    /// files into its drop folder instead of putting them on the clipboard
+    /// ("Send to", drop zone). Requires protocol version 5.
+    FileSend {
+        id: u64,
+        files: Vec<FileMetadata>,
+    },
     FileRequest {
         id: u64,
         file_indices: Vec<u32>,
@@ -90,6 +97,7 @@ impl ClipboardMessage {
     pub const MSG_FILE_CHUNK: u8 = 13;
     pub const MSG_FILE_COMPLETE: u8 = 14;
     pub const MSG_FILE_CHUNK_ACK: u8 = 15;
+    pub const MSG_FILE_SEND: u8 = 16;
 
     pub fn encode(&self, out: &mut impl Write, version: u16) -> io::Result<()> {
         match self {
@@ -175,17 +183,12 @@ impl ClipboardMessage {
             }
             ClipboardMessage::FileOffer { id, files } => {
                 if version >= 4 {
-                    out.write_all(&[Self::MSG_FILE_OFFER])?;
-                    out.write_all(&id.to_be_bytes())?;
-                    let count = std::cmp::min(files.len(), 10_000) as u32;
-                    out.write_all(&count.to_be_bytes())?;
-                    for f in files.iter().take(count as usize) {
-                        let bytes = f.name.as_bytes();
-                        let len = std::cmp::min(bytes.len(), 255) as u8;
-                        out.write_all(&[len])?;
-                        out.write_all(&bytes[..len as usize])?;
-                        out.write_all(&f.size.to_be_bytes())?;
-                    }
+                    encode_file_list(out, Self::MSG_FILE_OFFER, *id, files)?;
+                }
+            }
+            ClipboardMessage::FileSend { id, files } => {
+                if version >= 5 {
+                    encode_file_list(out, Self::MSG_FILE_SEND, *id, files)?;
                 }
             }
             ClipboardMessage::FileRequest { id, file_indices } => {
@@ -385,33 +388,12 @@ impl ClipboardMessage {
                 })
             }
             Self::MSG_FILE_OFFER => {
-                let mut id_b = [0u8; 8];
-                src.read_exact(&mut id_b)?;
-                let mut count_b = [0u8; 4];
-                src.read_exact(&mut count_b)?;
-                let count = u32::from_be_bytes(count_b);
-                if count > 10_000 {
-                    return Err(ProtocolError::InvalidMessageType(Self::MSG_FILE_OFFER));
-                }
-                let mut files = Vec::with_capacity(count as usize);
-                for _ in 0..count {
-                    let mut len_b = [0u8; 1];
-                    src.read_exact(&mut len_b)?;
-                    let len = len_b[0] as usize;
-                    let mut name_b = vec![0u8; len];
-                    src.read_exact(&mut name_b)?;
-                    let name = String::from_utf8(name_b)?;
-                    let mut size_b = [0u8; 8];
-                    src.read_exact(&mut size_b)?;
-                    files.push(FileMetadata {
-                        name,
-                        size: u64::from_be_bytes(size_b),
-                    });
-                }
-                Ok(ClipboardMessage::FileOffer {
-                    id: u64::from_be_bytes(id_b),
-                    files,
-                })
+                let (id, files) = decode_file_list(src, Self::MSG_FILE_OFFER)?;
+                Ok(ClipboardMessage::FileOffer { id, files })
+            }
+            Self::MSG_FILE_SEND => {
+                let (id, files) = decode_file_list(src, Self::MSG_FILE_SEND)?;
+                Ok(ClipboardMessage::FileSend { id, files })
             }
             Self::MSG_FILE_REQUEST => {
                 let mut id_b = [0u8; 8];
@@ -490,5 +472,110 @@ impl ClipboardMessage {
             }
             t => Err(ProtocolError::InvalidMessageType(t)),
         }
+    }
+}
+
+/// Shared wire format of [`ClipboardMessage::FileOffer`] and
+/// [`ClipboardMessage::FileSend`]: id, file count, then (name, size) pairs.
+fn encode_file_list(
+    out: &mut impl Write,
+    msg_type: u8,
+    id: u64,
+    files: &[FileMetadata],
+) -> io::Result<()> {
+    out.write_all(&[msg_type])?;
+    out.write_all(&id.to_be_bytes())?;
+    let count = std::cmp::min(files.len(), 10_000) as u32;
+    out.write_all(&count.to_be_bytes())?;
+    for f in files.iter().take(count as usize) {
+        let bytes = f.name.as_bytes();
+        let len = std::cmp::min(bytes.len(), 255) as u8;
+        out.write_all(&[len])?;
+        out.write_all(&bytes[..len as usize])?;
+        out.write_all(&f.size.to_be_bytes())?;
+    }
+    Ok(())
+}
+
+fn decode_file_list(
+    src: &mut impl Read,
+    msg_type: u8,
+) -> Result<(u64, Vec<FileMetadata>), ProtocolError> {
+    let mut id_b = [0u8; 8];
+    src.read_exact(&mut id_b)?;
+    let mut count_b = [0u8; 4];
+    src.read_exact(&mut count_b)?;
+    let count = u32::from_be_bytes(count_b);
+    if count > 10_000 {
+        return Err(ProtocolError::InvalidMessageType(msg_type));
+    }
+    let mut files = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        let mut len_b = [0u8; 1];
+        src.read_exact(&mut len_b)?;
+        let len = len_b[0] as usize;
+        let mut name_b = vec![0u8; len];
+        src.read_exact(&mut name_b)?;
+        let name = String::from_utf8(name_b)?;
+        let mut size_b = [0u8; 8];
+        src.read_exact(&mut size_b)?;
+        files.push(FileMetadata {
+            name,
+            size: u64::from_be_bytes(size_b),
+        });
+    }
+    Ok((u64::from_be_bytes(id_b), files))
+}
+
+#[cfg(test)]
+mod file_send_tests {
+    use super::*;
+
+    fn files() -> Vec<FileMetadata> {
+        vec![
+            FileMetadata {
+                name: "a.txt".into(),
+                size: 3,
+            },
+            FileMetadata {
+                name: "Bild ä.png".into(),
+                size: 1 << 33,
+            },
+        ]
+    }
+
+    #[test]
+    fn file_send_roundtrip_v5() {
+        let msg = ClipboardMessage::FileSend {
+            id: 42,
+            files: files(),
+        };
+        let mut buf = Vec::new();
+        msg.encode(&mut buf, 5).unwrap();
+        assert_eq!(buf[0], ClipboardMessage::MSG_FILE_SEND);
+        assert_eq!(ClipboardMessage::decode(&mut buf.as_slice()).unwrap(), msg);
+    }
+
+    #[test]
+    fn file_offer_roundtrip_unchanged() {
+        let msg = ClipboardMessage::FileOffer {
+            id: 7,
+            files: files(),
+        };
+        let mut buf = Vec::new();
+        msg.encode(&mut buf, 4).unwrap();
+        assert_eq!(buf[0], ClipboardMessage::MSG_FILE_OFFER);
+        assert_eq!(ClipboardMessage::decode(&mut buf.as_slice()).unwrap(), msg);
+    }
+
+    #[test]
+    fn file_send_not_sent_to_v4_peer() {
+        let msg = ClipboardMessage::FileSend {
+            id: 1,
+            files: files(),
+        };
+        let mut buf = Vec::new();
+        msg.encode(&mut buf, 4).unwrap();
+        assert!(buf.is_empty());
     }
 }
