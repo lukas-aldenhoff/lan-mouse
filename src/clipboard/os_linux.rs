@@ -1,86 +1,8 @@
-use ashpd::desktop::Session;
-use futures::{Stream, StreamExt};
+use futures::Stream;
 use std::pin::Pin;
 use tokio::io::AsyncReadExt;
 
 use crate::clipboard::task::{ClipboardPortal, ClipboardTask};
-
-pub struct AshpdClipboardPortal {
-    clipboard: std::sync::Arc<ashpd::desktop::clipboard::Clipboard>,
-    _session: std::sync::Arc<Session<ashpd::desktop::input_capture::InputCapture>>,
-}
-
-impl AshpdClipboardPortal {
-    pub async fn new(
-        session: std::sync::Arc<Session<ashpd::desktop::input_capture::InputCapture>>,
-    ) -> Result<Self, String> {
-        let clipboard = ashpd::desktop::clipboard::Clipboard::new()
-            .await
-            .map_err(|e| e.to_string())?;
-        Ok(Self {
-            clipboard: std::sync::Arc::new(clipboard),
-            _session: session,
-        })
-    }
-}
-
-impl ClipboardPortal for AshpdClipboardPortal {
-    fn receive_selection_owner_changed(
-        &self,
-    ) -> Pin<
-        Box<dyn std::future::Future<Output = Pin<Box<dyn Stream<Item = ()> + Send>>> + Send + '_>,
-    > {
-        let wl_portal = WlClipboardPortal::new();
-        Box::pin(async move { wl_portal.receive_selection_owner_changed().await })
-    }
-
-    fn receive_selection_transfer(
-        &self,
-    ) -> Pin<
-        Box<dyn std::future::Future<Output = Pin<Box<dyn Stream<Item = ()> + Send>>> + Send + '_>,
-    > {
-        let wl_portal = WlClipboardPortal::new();
-        Box::pin(async move { wl_portal.receive_selection_transfer().await })
-    }
-
-    fn selection_write<'a>(
-        &'a self,
-        items: Vec<super::task::ClipboardItem>,
-    ) -> Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
-        // Delegate to wl-clipboard for actual writing
-        let wl_portal = WlClipboardPortal::new();
-        Box::pin(async move { wl_portal.selection_write(items).await })
-    }
-
-    fn selection_read<'a>(
-        &'a self,
-        mime: &'a str,
-    ) -> Pin<Box<dyn std::future::Future<Output = Result<Vec<u8>, String>> + Send + 'a>> {
-        let wl_portal = WlClipboardPortal::new();
-        let mime_str = mime.to_string();
-        Box::pin(async move { wl_portal.selection_read(&mime_str).await })
-    }
-
-    fn set_selection<'a>(
-        &'a self,
-        mime: &'a str,
-    ) -> Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
-        let wl_portal = WlClipboardPortal::new();
-        let mime_str = mime.to_string();
-        Box::pin(async move { wl_portal.set_selection(&mime_str).await })
-    }
-
-    fn get_available_mime_types(
-        &self,
-    ) -> Pin<Box<dyn std::future::Future<Output = Result<Vec<String>, String>> + Send + '_>> {
-        let wl_portal = WlClipboardPortal::new();
-        Box::pin(async move { wl_portal.get_available_mime_types().await })
-    }
-
-    fn eager_fetch(&self) -> bool {
-        true
-    }
-}
 
 pub struct WlClipboardPortal {
     current_copy_child:
@@ -306,18 +228,18 @@ impl ClipboardPortal for WlClipboardPortal {
     }
 }
 
+/// Runs the clipboard task on the Wayland data-control protocol
+/// (wl-clipboard-rs for writing, `wl-paste` for reading and watching).
+///
+/// This deliberately does not wait for an input-capture portal session: a
+/// machine that only receives input (and compositors without the
+/// InputCapture portal, e.g. niri or other wlroots-based ones) never gets
+/// one, and the clipboard would then silently drop everything it receives.
 pub fn init_clipboard_task() {
     tokio::task::spawn_local(async {
-        let session_rx = input_capture::libei::get_clipboard_session_rx();
-        ClipboardTask::run_with_factory(session_rx, |session| async move {
-            match AshpdClipboardPortal::new(session).await {
-                Ok(portal) => Some(Box::new(portal) as Box<dyn ClipboardPortal>),
-                Err(e) => {
-                    log::warn!("Failed to create ashpd Clipboard proxy: {}", e);
-                    log::info!("Falling back to wl-clipboard for Linux Wayland clipboard support");
-                    Some(Box::new(WlClipboardPortal::new()) as Box<dyn ClipboardPortal>)
-                }
-            }
+        let (_session_tx, session_rx) = tokio::sync::watch::channel(Some(()));
+        ClipboardTask::run_with_factory(session_rx, |()| async {
+            Some(Box::new(WlClipboardPortal::new()) as Box<dyn ClipboardPortal>)
         })
         .await
     });
