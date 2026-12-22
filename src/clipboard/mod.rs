@@ -46,6 +46,44 @@ pub static LOCAL_CLIPBOARD_CHANGED: LazyLock<broadcast::Sender<()>> = LazyLock::
     tx
 });
 
+/// Protocol versions of the clipboard connections that are currently open,
+/// keyed by a per-connection id. Maintained by [`OpenConnection`].
+static OPEN_CONNECTIONS: LazyLock<std::sync::Mutex<std::collections::HashMap<u64, u16>>> =
+    LazyLock::new(Default::default);
+static NEXT_CONNECTION_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Registers an open clipboard connection for as long as it is alive.
+pub(crate) struct OpenConnection(u64);
+
+impl OpenConnection {
+    pub(crate) fn new(protocol_version: u16) -> Self {
+        let id = NEXT_CONNECTION_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        OPEN_CONNECTIONS.lock().unwrap().insert(id, protocol_version);
+        Self(id)
+    }
+}
+
+impl Drop for OpenConnection {
+    fn drop(&mut self) {
+        OPEN_CONNECTIONS.lock().unwrap().remove(&self.0);
+    }
+}
+
+/// Why files can't be sent right now, if they can't.
+pub fn send_files_unavailable() -> Option<&'static str> {
+    let open = OPEN_CONNECTIONS.lock().unwrap();
+    if open.is_empty() {
+        Some(
+            "not connected to the other computer: the clipboard/file connection is down \
+             (is lan-mouse running there, and TCP on the lan-mouse port open in its firewall?)",
+        )
+    } else if !open.values().any(|&v| v >= 5) {
+        Some("the other computer runs an older lan-mouse that can't receive sent files")
+    } else {
+        None
+    }
+}
+
 /// Highest clipboard protocol version this build speaks.
 /// v5 adds [`ClipboardMessage::FileSend`].
 pub const PROTOCOL_VERSION: u16 = 5;

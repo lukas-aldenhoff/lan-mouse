@@ -174,13 +174,16 @@ impl LanMouseListener {
 
                                     log::info!("Clipboard TCP connection: initiating to {tcp_addr} (identity tie-breaker)");
 
-                                    let c_cert = local_cert_clone.clone();
-                                    let remote_fp_clone = fingerprint.clone();
-                                    tokio::task::spawn_local(async move {
-                                        if let Err(e) = crate::clipboard::transport::connect_clipboard(remote_fp_clone, tcp_addr, c_cert).await {
-                                            log::warn!("Clipboard TCP connection failed: {e}");
-                                        }
-                                    });
+                                    let input_conns = conns_clone.clone();
+                                    crate::clipboard::transport::keep_clipboard_connected(
+                                        fingerprint.clone(),
+                                        tcp_addr,
+                                        local_cert_clone.clone(),
+                                        move || {
+                                            let conns = input_conns.clone();
+                                            async move { conns.lock().await.iter().any(|(a, _)| *a == addr) }
+                                        },
+                                    );
                                 } else {
                                     log::info!("Clipboard TCP connection: waiting for {addr} to initiate (identity tie-breaker)");
                                 }

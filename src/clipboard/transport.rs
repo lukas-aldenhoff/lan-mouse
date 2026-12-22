@@ -103,6 +103,68 @@ pub async fn write_message<W: AsyncWriteExt + Unpin>(
     Ok(())
 }
 
+/// Aborts the wrapped task when dropped, so a connection's write half never
+/// outlives its read loop (e.g. when the connection task itself is aborted).
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+thread_local! {
+    /// The reconnect loop per peer fingerprint (see [`keep_clipboard_connected`]).
+    static RECONNECT_LOOPS: std::cell::RefCell<std::collections::HashMap<String, tokio::task::AbortHandle>> =
+        Default::default();
+}
+
+/// Keeps a clipboard connection to `addr` up for as long as `input_connected`
+/// says the input (DTLS) connection to that peer exists: reconnects after
+/// failures and disconnects with a backoff of 2s doubling up to 30s.
+///
+/// At most one loop runs per peer: starting a new one (e.g. after the input
+/// connection was re-established) aborts the previous loop and its connection,
+/// so messages are never delivered twice.
+pub fn keep_clipboard_connected<F, Fut>(
+    expected_fingerprint: String,
+    addr: SocketAddr,
+    cert: Certificate,
+    input_connected: F,
+) where
+    F: Fn() -> Fut + 'static,
+    Fut: std::future::Future<Output = bool>,
+{
+    const MIN_BACKOFF: std::time::Duration = std::time::Duration::from_secs(2);
+    const MAX_BACKOFF: std::time::Duration = std::time::Duration::from_secs(30);
+    let key = expected_fingerprint.clone();
+    let task = tokio::task::spawn_local(async move {
+        let mut backoff = MIN_BACKOFF;
+        loop {
+            let started = std::time::Instant::now();
+            match connect_clipboard(expected_fingerprint.clone(), addr, cert.clone()).await {
+                Ok(()) => log::info!("Clipboard connection to {addr} ended"),
+                Err(e) => log::warn!("Clipboard connection to {addr} failed: {e}"),
+            }
+            if started.elapsed() > std::time::Duration::from_secs(60) {
+                backoff = MIN_BACKOFF; // it was up for a while: retry quickly
+            }
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(MAX_BACKOFF);
+            if !input_connected().await {
+                log::info!("Input connection to {addr} is gone, not reconnecting clipboard");
+                break;
+            }
+            log::info!("Reconnecting clipboard to {addr} ...");
+        }
+    });
+    RECONNECT_LOOPS.with(|loops| {
+        if let Some(previous) = loops.borrow_mut().insert(key, task.abort_handle()) {
+            previous.abort();
+        }
+    });
+}
+
 pub async fn connect_clipboard(
     expected_fingerprint: String,
     addr: SocketAddr,
@@ -169,6 +231,7 @@ pub async fn connect_clipboard(
         }
     };
 
+    let _open = super::OpenConnection::new(session_version);
     let mut outgoing_rx = super::CLIPBOARD_OUTGOING.subscribe();
     let _ = super::CLIPBOARD_TRANSPORT_CONNECTED.send(());
 
@@ -182,7 +245,7 @@ pub async fn connect_clipboard(
     ));
 
     // 5. Active receive and write loops
-    let write_task = tokio::task::spawn_local({
+    let write_task = AbortOnDrop(tokio::task::spawn_local({
         let received_offers = received_offers.clone();
         let received_requests = received_requests.clone();
         async move {
@@ -221,7 +284,7 @@ pub async fn connect_clipboard(
                 }
             }
         }
-    });
+    }));
 
     loop {
         match read_message(&mut rx).await {
@@ -270,7 +333,7 @@ pub async fn connect_clipboard(
             }
             Err(e) => {
                 log::warn!("Clipboard connection to {addr} closed: {e}");
-                write_task.abort();
+                drop(write_task);
                 break;
             }
         }
@@ -345,6 +408,7 @@ pub async fn listen_clipboard(
                             {
                                 log::warn!("Failed to send clipboard HelloAck to {peer_addr}: {e}");
                             } else {
+                                let _open = super::OpenConnection::new(session_version);
                                 let mut outgoing_rx = super::CLIPBOARD_OUTGOING.subscribe();
                                 let _ = super::CLIPBOARD_TRANSPORT_CONNECTED.send(());
                                 let (mut rx, mut tx) = tokio::io::split(tls_stream);

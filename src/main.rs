@@ -10,7 +10,9 @@ use lan_mouse::{
 use lan_mouse_cli::CliError;
 #[cfg(feature = "gtk")]
 use lan_mouse_gtk::GtkError;
-use lan_mouse_ipc::{ConnectionError, FrontendRequest, IpcError, IpcListenerCreationError};
+use lan_mouse_ipc::{
+    ConnectionError, FrontendEvent, FrontendRequest, IpcError, IpcListenerCreationError,
+};
 use std::{future::Future, io, process};
 use thiserror::Error;
 use tokio::task::LocalSet;
@@ -136,9 +138,26 @@ fn send_files(files: Vec<std::path::PathBuf>) -> Result<(), LanMouseError> {
         }
         paths.push(path);
     }
-    let (_events, mut requests) = lan_mouse_ipc::try_connect()?;
+    let (mut events, mut requests) = lan_mouse_ipc::try_connect()?;
     requests.request(FrontendRequest::SendFiles(paths))?;
-    Ok(())
+
+    // wait for the service's verdict; other events are for other frontends
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        while let Some(Ok(event)) = events.next_event() {
+            if let FrontendEvent::SendFilesResult { error } = event {
+                let _ = tx.send(error);
+                return;
+            }
+        }
+    });
+    match rx.recv_timeout(std::time::Duration::from_secs(5)) {
+        Ok(None) => Ok(()),
+        Ok(Some(error)) => Err(LanMouseError::Send(error)),
+        Err(_) => Err(LanMouseError::Send(
+            "no answer from lan-mouse (is the running lan-mouse up to date?)".into(),
+        )),
+    }
 }
 
 #[cfg(windows)]

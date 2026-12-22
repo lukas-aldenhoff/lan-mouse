@@ -436,6 +436,8 @@ fn build_ui(app: &Application, service_spawned: bool) {
                     } => {
                         window.transfer_failed(transfer_id, reason);
                     }
+                    // reported by the `lan-mouse send` process that asked
+                    FrontendEvent::SendFilesResult { .. } => {}
                 }
             }
         }

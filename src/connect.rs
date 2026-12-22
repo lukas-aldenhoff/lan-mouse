@@ -103,10 +103,7 @@ pub(crate) struct LanMouseConnection {
 }
 
 impl LanMouseConnection {
-    pub(crate) fn new(
-        cert: Certificate,
-        client_manager: ClientManager,
-    ) -> Self {
+    pub(crate) fn new(cert: Certificate, client_manager: ClientManager) -> Self {
         let (recv_tx, recv_rx) = channel();
         Self {
             cert,
@@ -232,21 +229,17 @@ async fn connect_to_handle(
         // trusted implicitly just because we connected to their address.
         if let Some(remote_fp) = remote_fingerprint {
             if local_fingerprint > remote_fp {
-                let cert_clone = cert.clone();
-                let remote_fp_clone = remote_fp.clone();
-                let tcp_addr = addr; // connect_to_handle already uses the configured port, so addr is fine
-
-                spawn_local(async move {
-                    if let Err(e) = crate::clipboard::transport::connect_clipboard(
-                        remote_fp_clone,
-                        tcp_addr,
-                        cert_clone,
-                    )
-                    .await
-                    {
-                        log::warn!("Clipboard TCP connection to {tcp_addr} failed: {e}");
-                    }
-                });
+                // connect_to_handle already uses the configured port, so addr is fine
+                let conns = conns.clone();
+                crate::clipboard::transport::keep_clipboard_connected(
+                    remote_fp.clone(),
+                    addr,
+                    cert.clone(),
+                    move || {
+                        let conns = conns.clone();
+                        async move { conns.lock().await.contains_key(&addr) }
+                    },
+                );
             } else {
                 log::info!(
                     "Clipboard TCP connection: waiting for {addr} to initiate (identity tie-breaker)"

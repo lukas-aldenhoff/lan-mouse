@@ -307,10 +307,19 @@ impl Service {
                 self.update_window_identifier(handle);
             }
             FrontendRequest::SendFiles(files) => {
-                log::info!("sending {} file(s) to peer", files.len());
-                if crate::clipboard::SEND_FILES.send(files).is_err() {
-                    log::warn!("file transfer task is not running");
+                let count = files.len();
+                let error = match crate::clipboard::send_files_unavailable() {
+                    Some(reason) => Some(reason.to_string()),
+                    None => crate::clipboard::SEND_FILES
+                        .send(files)
+                        .err()
+                        .map(|_| "the file transfer task is not running".to_string()),
+                };
+                match &error {
+                    None => log::info!("sending {count} file(s) to peer"),
+                    Some(e) => log::warn!("cannot send {count} file(s): {e}"),
                 }
+                self.notify_frontend(FrontendEvent::SendFilesResult { error });
             }
         }
     }

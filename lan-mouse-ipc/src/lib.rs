@@ -246,6 +246,9 @@ pub enum FrontendEvent {
     TransferCompleted { transfer_id: u64 },
     /// file transfer failed
     TransferFailed { transfer_id: u64, reason: String },
+    /// answer to [`FrontendRequest::SendFiles`]: `None` if the files are
+    /// being sent, otherwise why not
+    SendFilesResult { error: Option<String> },
 }
 
 #[derive(Debug, Eq, PartialEq, Clone, Serialize, Deserialize)]

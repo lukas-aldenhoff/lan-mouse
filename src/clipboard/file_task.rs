@@ -94,7 +94,10 @@ pub fn init_file_task() {
                     handle_incoming_message(msg, &mut active_outgoing, &mut active_incoming).await;
                 }
                 Ok(_) = transport_connected_rx.recv() => {
-                    if let Some(outgoing) = &active_outgoing {
+                    // Re-offer the current clipboard files to the (re)connected
+                    // peer. Sends to the drop folder are one-shot: repeating
+                    // them would deliver the same files again on every reconnect.
+                    if let Some(outgoing) = active_outgoing.as_ref().filter(|o| !o.to_drop_dir) {
                         log::info!("Transport connected, resending offer {}", outgoing.id);
                         let _ = super::CLIPBOARD_OUTGOING.send(outgoing.offer_message());
                     }
