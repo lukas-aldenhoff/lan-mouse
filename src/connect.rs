@@ -9,7 +9,7 @@ use std::{
     io,
     net::SocketAddr,
     rc::Rc,
-    sync::{Arc, RwLock},
+    sync::Arc,
     time::Duration,
 };
 use thiserror::Error;
@@ -100,14 +100,12 @@ pub(crate) struct LanMouseConnection {
     recv_rx: Receiver<(ClientHandle, ProtoEvent)>,
     recv_tx: Sender<(ClientHandle, ProtoEvent)>,
     ping_response: Rc<RefCell<HashSet<SocketAddr>>>,
-    authorized_keys: Arc<RwLock<HashMap<String, String>>>,
 }
 
 impl LanMouseConnection {
     pub(crate) fn new(
         cert: Certificate,
         client_manager: ClientManager,
-        authorized_keys: Arc<RwLock<HashMap<String, String>>>,
     ) -> Self {
         let (recv_tx, recv_rx) = channel();
         Self {
@@ -118,7 +116,6 @@ impl LanMouseConnection {
             recv_rx,
             recv_tx,
             ping_response: Default::default(),
-            authorized_keys,
         }
     }
 
@@ -167,7 +164,6 @@ impl LanMouseConnection {
                 self.connecting.clone(),
                 self.recv_tx.clone(),
                 self.ping_response.clone(),
-                self.authorized_keys.clone(),
             ));
         }
         Err(LanMouseConnectionError::NotConnected)
@@ -183,7 +179,6 @@ async fn connect_to_handle(
     connecting: Rc<Mutex<HashSet<ClientHandle>>>,
     tx: Sender<(ClientHandle, ProtoEvent)>,
     ping_response: Rc<RefCell<HashSet<SocketAddr>>>,
-    authorized_keys: Arc<RwLock<HashMap<String, String>>>,
 ) -> Result<(), LanMouseConnectionError> {
     log::info!("client {handle} connecting ...");
     // sending did not work, figure out active conn.
@@ -232,19 +227,10 @@ async fn connect_to_handle(
             };
         let local_fingerprint = crate::crypto::generate_fingerprint(&cert.certificate[0]);
 
+        // The clipboard channel is TLS with mutual fingerprint checks: it only
+        // comes up if both sides have authorized each other. Peers are never
+        // trusted implicitly just because we connected to their address.
         if let Some(remote_fp) = remote_fingerprint {
-            // Auto-authorize the remote peer's fingerprint since we explicitly connected to it
-            {
-                let mut keys = authorized_keys.write().unwrap();
-                if !keys.contains_key(&remote_fp) {
-                    keys.insert(
-                        remote_fp.clone(),
-                        "auto-discovered (connected via IP)".to_string(),
-                    );
-                    log::info!("Auto-authorized connected peer: {}", remote_fp);
-                }
-            }
-
             if local_fingerprint > remote_fp {
                 let cert_clone = cert.clone();
                 let remote_fp_clone = remote_fp.clone();

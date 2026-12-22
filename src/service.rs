@@ -144,11 +144,7 @@ impl Service {
             client_manager.clone(),
         )
         .await?;
-        let conn = LanMouseConnection::new(
-            cert.clone(),
-            client_manager.clone(),
-            authorized_keys.clone(),
-        );
+        let conn = LanMouseConnection::new(cert.clone(), client_manager.clone());
 
         // input capture + emulation
         let capture_backend = config.capture_backend().map(|b| b.into());
