@@ -3,6 +3,7 @@ pub mod capture_test;
 pub mod client;
 pub mod clipboard;
 pub mod config;
+mod drop_zone;
 mod connect;
 pub(crate) mod crypto;
 mod dns;
