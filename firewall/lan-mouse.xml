@@ -3,6 +3,8 @@
 <!-- configure manually: /etc/firewalld/services/lan-mouse.xml -->
 <service>
   <short>LAN Mouse</short>
-  <description>mouse and keyboard sharing via LAN</description>
+  <description>mouse and keyboard sharing, clipboard and file transfer via LAN</description>
   <port port="4242" protocol="udp"/>
+  <!-- clipboard and file transfer (TLS over TCP) -->
+  <port port="4242" protocol="tcp"/>
 </service>

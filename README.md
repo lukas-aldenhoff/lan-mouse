@@ -328,6 +328,7 @@ It is of the form "aa:bb:cc:..."
 Authorized devices can be persisted using the configuration file (see [Configuration](#configuration)).
 
 If the device still can not be entered, make sure you have UDP port `4242` (or the one selected) opened up in your firewall.
+Clipboard sync and file transfer additionally need TCP on the same port.
 </details>
 
 <details>
