@@ -68,6 +68,7 @@ impl LanMouseListener {
         port: u16,
         cert: Certificate,
         authorized_keys: Arc<RwLock<HashMap<String, String>>>,
+        client_manager: crate::client::ClientManager,
     ) -> Result<Self, ListenerCreationError> {
         let (listen_tx, listen_rx) = channel();
         let (request_port_change, mut request_port_change_rx) = channel();
@@ -84,11 +85,7 @@ impl LanMouseListener {
                         .iter()
                         .map(|c| crypto::generate_fingerprint(c))
                         .collect::<Vec<_>>();
-                    if authorized
-                        .read()
-                        .expect("lock")
-                        .contains_key(&fingerprints[0])
-                    {
+                    if crate::crypto::verify_peer_fingerprint(&fingerprints[0], &authorized) {
                         Ok(())
                     } else {
                         let fingerprint = fingerprints.into_iter().next().expect("fingerprint");
@@ -112,6 +109,28 @@ impl LanMouseListener {
         let listen_addr = SocketAddr::new("0.0.0.0".parse().expect("invalid ip"), port);
         let mut listener = listen(listen_addr, cfg.clone()).await?;
 
+        // --- Phase 1: Clipboard TCP Listener ---
+        let tcp_listen_addr = SocketAddr::new("0.0.0.0".parse().expect("invalid ip"), port);
+        if let Ok(tcp_listener) = tokio::net::TcpListener::bind(tcp_listen_addr).await {
+            log::info!(
+                "Clipboard TCP listener successfully bound to {}",
+                tcp_listen_addr
+            );
+            let tcp_cert = cert.clone();
+            let tcp_auth = authorized_keys.clone();
+            spawn_local(async move {
+                if let Err(e) =
+                    crate::clipboard::transport::listen_clipboard(tcp_listener, tcp_cert, tcp_auth)
+                        .await
+                {
+                    log::warn!("Clipboard TCP listener error: {e}");
+                }
+            });
+        } else {
+            log::warn!("Failed to bind clipboard TCP listener on port {}", port);
+        }
+        // ----------------------------------------
+
         let conns: Rc<AsyncMutex<Vec<(SocketAddr, ArcConn)>>> =
             Rc::new(AsyncMutex::new(Vec::new()));
 
@@ -119,6 +138,8 @@ impl LanMouseListener {
         let listen_task: JoinHandle<()> = {
             let listen_tx = listen_tx.clone();
             let connection_attempts = connection_attempts.clone();
+            let local_cert_clone = cert.clone();
+            let cm_clone = client_manager.clone();
             spawn_local(async move {
                 loop {
                     let sleep = tokio::time::sleep(Duration::from_secs(2));
@@ -134,7 +155,36 @@ impl LanMouseListener {
                                 let certs = dtls_conn.connection_state().await.peer_certificates;
                                 let cert = certs.first().expect("cert");
                                 let fingerprint = crypto::generate_fingerprint(cert);
-                                listen_tx.send(ListenEvent::Accept { addr, fingerprint }).expect("channel closed");
+                                listen_tx.send(ListenEvent::Accept { addr, fingerprint: fingerprint.clone() }).expect("channel closed");
+
+                                let local_fingerprint = crypto::generate_fingerprint(&local_cert_clone.certificate[0]);
+                                if local_fingerprint > fingerprint {
+                                    let mut tcp_addr = addr;
+                                    let cm = cm_clone.clone();
+
+                                    if let Some(handle) = cm.get_client(addr) {
+                                        if let Some(port) = cm.get_port(handle) {
+                                            tcp_addr.set_port(port);
+                                        } else {
+                                            tcp_addr.set_port(lan_mouse_ipc::DEFAULT_PORT);
+                                        }
+                                    } else {
+                                        tcp_addr.set_port(lan_mouse_ipc::DEFAULT_PORT);
+                                    }
+
+                                    log::info!("Clipboard TCP connection: initiating to {tcp_addr} (identity tie-breaker)");
+
+                                    let c_cert = local_cert_clone.clone();
+                                    let remote_fp_clone = fingerprint.clone();
+                                    tokio::task::spawn_local(async move {
+                                        if let Err(e) = crate::clipboard::transport::connect_clipboard(remote_fp_clone, tcp_addr, c_cert).await {
+                                            log::warn!("Clipboard TCP connection failed: {e}");
+                                        }
+                                    });
+                                } else {
+                                    log::info!("Clipboard TCP connection: waiting for {addr} to initiate (identity tie-breaker)");
+                                }
+
                                 spawn_local(read_loop(conns_clone.clone(), addr, conn, listen_tx.clone()));
                             },
                             Err(e) => {

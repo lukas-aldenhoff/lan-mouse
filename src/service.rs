@@ -137,9 +137,18 @@ impl Service {
 
         let authorized_keys = Arc::new(RwLock::new(config.authorized_fingerprints()));
         // listener + connection
-        let listener =
-            LanMouseListener::new(config.port(), cert.clone(), authorized_keys.clone()).await?;
-        let conn = LanMouseConnection::new(cert.clone(), client_manager.clone());
+        let listener = LanMouseListener::new(
+            config.port(),
+            cert.clone(),
+            authorized_keys.clone(),
+            client_manager.clone(),
+        )
+        .await?;
+        let conn = LanMouseConnection::new(
+            cert.clone(),
+            client_manager.clone(),
+            authorized_keys.clone(),
+        );
 
         // input capture + emulation
         let capture_backend = config.capture_backend().map(|b| b.into());
@@ -177,6 +186,8 @@ impl Service {
         let resolver = DnsResolver::new()?;
 
         let port = config.port();
+        crate::clipboard::init_clipboard_task();
+
         let service = Self {
             config,
             capture,
@@ -202,6 +213,8 @@ impl Service {
     }
 
     pub async fn run(&mut self) -> Result<(), ServiceError> {
+        let mut transfer_events = crate::clipboard::TRANSFER_EVENTS.subscribe();
+
         let active = self.client_manager.active_clients();
         for handle in active.iter() {
             // small hack: `activate_client()` checks, if the client
@@ -221,6 +234,7 @@ impl Service {
                 event = self.emulation.event() => self.handle_emulation_event(event),
                 event = self.capture.event() => self.handle_capture_event(event),
                 event = self.resolver.event() => self.handle_resolver_event(event),
+                Ok(event) = transfer_events.recv() => self.notify_frontend(event),
                 _ = self.config.changed() => self.handle_config_change(),
                 r = signal::ctrl_c() => break r.expect("failed to wait for CTRL+C"),
             }
@@ -383,10 +397,25 @@ impl Service {
                 } else {
                     self.update_incoming(addr, pos, fingerprint);
                 }
+
+                if let Some(handle) = self.client_manager.get_client(addr) {
+                    let _ = crate::clipboard::ACTIVE_CLIPBOARD_PEER.send(Some(handle));
+                }
             }
             EmulationEvent::Disconnected { addr } => {
                 if let Some(addr) = self.remove_incoming(addr) {
                     self.notify_frontend(FrontendEvent::IncomingDisconnected(addr));
+                }
+
+                if let Some(handle) = self.client_manager.get_client(addr) {
+                    crate::clipboard::ACTIVE_CLIPBOARD_PEER.send_if_modified(|current| {
+                        if *current == Some(handle) {
+                            *current = None;
+                            true
+                        } else {
+                            false
+                        }
+                    });
                 }
             }
             EmulationEvent::PortChanged(port) => match port {
@@ -443,10 +472,19 @@ impl Service {
             ICaptureEvent::ClientEntered(handle) => {
                 log::info!("entering client {handle} ...");
                 self.spawn_hook_command(handle, HookKind::Enter);
+                let _ = crate::clipboard::ACTIVE_CLIPBOARD_PEER.send(Some(handle));
             }
             ICaptureEvent::ClientLeft(handle) => {
                 log::info!("leaving client {handle} ...");
                 self.spawn_hook_command(handle, HookKind::Leave);
+                crate::clipboard::ACTIVE_CLIPBOARD_PEER.send_if_modified(|current| {
+                    if *current == Some(handle) {
+                        *current = None;
+                        true
+                    } else {
+                        false
+                    }
+                });
             }
         }
     }
