@@ -85,11 +85,18 @@ fn run() -> Result<(), LanMouseError> {
             #[cfg(feature = "gtk")]
             {
                 // Only spawn a new daemon if one isn't already running
+                // started from Explorer / autostart / Start menu: drop the
+                // console window Windows opened for us; logs go to a file
+                #[cfg(windows)]
+                let log_file = windows_console::detach_own_console().then(service_log_path);
+                #[cfg(not(windows))]
+                let log_file = None;
+
                 let mut service = if lan_mouse_ipc::is_service_running() {
                     log::info!("daemon already running, connecting to existing instance");
                     None
                 } else {
-                    Some(start_service()?)
+                    Some(start_service(log_file)?)
                 };
                 let res = lan_mouse_gtk::run(config::local_commit(), service.is_some());
                 if let Some(ref mut service) = service {
@@ -189,14 +196,65 @@ where
     Ok(runtime.block_on(LocalSet::new().run_until(f))?)
 }
 
+/// Start the service as a child process. With `log_file`, it runs without
+/// a console window and its log output goes to that file instead.
 #[cfg(feature = "gtk")]
-fn start_service() -> Result<process::Child, io::Error> {
-    let child = process::Command::new(std::env::current_exe()?)
+fn start_service(log_file: Option<std::path::PathBuf>) -> Result<process::Child, io::Error> {
+    let mut command = process::Command::new(std::env::current_exe()?);
+    command
         .args(std::env::args().skip(1))
         .arg("--wait-for-window")
-        .arg("daemon")
-        .spawn()?;
-    Ok(child)
+        .arg("daemon");
+    if let Some(path) = log_file {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        // keep the previous run's log around
+        let _ = std::fs::rename(&path, path.with_extension("old.log"));
+        let log = std::fs::File::create(&path)?;
+        command
+            .stdin(process::Stdio::null())
+            .stdout(log.try_clone()?)
+            .stderr(log);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+    }
+    command.spawn()
+}
+
+/// `%LOCALAPPDATA%\lan-mouse\lan-mouse.log`, next to the config file.
+#[cfg(all(windows, feature = "gtk"))]
+fn service_log_path() -> std::path::PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("lan-mouse").join("lan-mouse.log")
+}
+
+#[cfg(all(windows, feature = "gtk"))]
+mod windows_console {
+    use windows::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
+
+    /// Detach from the console if Windows created it just for this process
+    /// (started from Explorer, the Start menu or autostart), which closes
+    /// its window. A console shared with a shell (started from a terminal)
+    /// is kept, so the log stays visible there.
+    pub(super) fn detach_own_console() -> bool {
+        let mut processes = [0u32; 2];
+        let attached = unsafe { GetConsoleProcessList(&mut processes) };
+        if attached != 1 {
+            return false;
+        }
+        log::info!(
+            "detaching from console; service log: {}",
+            super::service_log_path().display()
+        );
+        unsafe { FreeConsole() }.is_ok()
+    }
 }
 
 async fn run_service(config: Config) -> Result<(), ServiceError> {

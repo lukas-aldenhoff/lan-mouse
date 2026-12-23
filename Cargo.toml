@@ -83,7 +83,10 @@ wl-clipboard-rs = "0.9.3"
 clipboard-win = { version = "5.4.1", features = ["monitor"] }
 image = { version = "0.25", default-features = false, features = ["png", "bmp", "jpeg"] }
 winrt-notification = "0.5.1"
-windows = { version = "0.61.2", features = ["Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.61.2", features = [
+    "Win32_System_Console",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [features]
 default = [
