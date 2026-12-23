@@ -257,15 +257,6 @@ fn start_routine(
     }
 }
 
-fn mouse_button_held() -> bool {
-    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
-    // most significant bit set: the button is down right now
-    let down = |vk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY| unsafe {
-        GetAsyncKeyState(vk.0 as i32) < 0
-    };
-    down(VK_LBUTTON) || down(VK_RBUTTON)
-}
-
 fn check_client_activation(wparam: WPARAM, lparam: LPARAM) -> bool {
     if wparam.0 != WM_MOUSEMOVE as usize {
         return ACTIVE_CLIENT.get().is_some();
@@ -280,13 +271,6 @@ fn check_client_activation(wparam: WPARAM, lparam: LPARAM) -> bool {
 
     /* client already active, no need to check */
     if ACTIVE_CLIENT.get().is_some() {
-        return ret;
-    }
-
-    /* never switch machines in the middle of a drag (files onto the drop
-     * zone at the screen edge, windows, selections): the drag would be torn
-     * apart, with its button release ending up on the other machine */
-    if mouse_button_held() {
         return ret;
     }
 

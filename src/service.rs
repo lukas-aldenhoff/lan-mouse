@@ -183,9 +183,6 @@ impl Service {
 
         let port = config.port();
         crate::clipboard::init_clipboard_task();
-        if let Some(target) = crate::drop_zone::DropTarget::from_clients(&config.clients()) {
-            crate::drop_zone::spawn(target);
-        }
 
         let service = Self {
             config,
